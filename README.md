@@ -14,6 +14,23 @@ go test -race ./...
 Time limits are flags: `-body 10s -first-token 10s -idle 15s -total 2m`. To see a 504, run
 `-mode slow -first-token 200ms`.
 
+## Traces
+
+Each request makes one OpenTelemetry span, printed as JSON on standard output.
+Logs go to standard error and carry the same `trace_id`. Prompts and replies are
+never recorded.
+
+| In the span | Meaning |
+| --- | --- |
+| Start and end time | Total time |
+| `gen_ai.response.time_to_first_chunk` | Seconds from calling the provider to the first token |
+| `gateway.tokens` | Token events sent to the client |
+| `gateway.outcome` | `completed`, `rejected`, `timeout`, `cancelled` or `failed` |
+| `http.response.status_code` | The status sent, 200 even if the stream failed later |
+
+The `gen_ai` names come from OpenTelemetry's conventions for generative AI,
+which are still in development and may change.
+
 ## Components
 
 The server depends only on the `Provider` interface.
@@ -64,9 +81,9 @@ If the client disconnects, `ctx` is cancelled and the provider goroutine stops.
 ```mermaid
 flowchart TD
     start[Request received] --> body{Body received<br/>in time?}
-    body -->|no| slow[408]
+    body -->|no| slow["408<br/>log: rejected"]
     body -->|yes| valid{Valid JSON<br/>with a prompt?}
-    valid -->|no| bad[400]
+    valid -->|no| bad["400<br/>log: rejected"]
     valid -->|yes| first{First event?}
     first -->|"error, or channel closed"| gateway502["502<br/>log: failed"]
     first -->|"first-token or total limit"| gateway504["504<br/>log: timeout"]
@@ -87,5 +104,4 @@ After the commit point the status can't change, so a failure is reported as an
 
 ## Not built yet
 
-- Traces with time to first token and total time.
 - A real provider.

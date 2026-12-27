@@ -12,6 +12,9 @@ import (
 	"os"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/manuelrojas19/model-gateway/internal/provider"
 )
 
@@ -47,6 +50,7 @@ type Server struct {
 	Provider provider.Provider
 	Limits   Limits
 	Log      *slog.Logger
+	Tracer   trace.Tracer // optional
 }
 
 // Handler returns the gateway's routes.
@@ -56,31 +60,46 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
+// result is how a request ended.
+type result struct {
+	status     int           // the HTTP status sent to the client
+	tokens     int           // token events sent to the client
+	firstToken time.Duration // from calling the provider; zero if none arrived
+	err        error
+}
+
 func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	ctx, span := s.startSpan(r)
+	defer span.End()
+
+	res := s.handle(ctx, w, r)
+	s.record(ctx, res, time.Since(start))
+}
+
+// handle answers one request.
+func (s *Server) handle(ctx context.Context, w http.ResponseWriter, r *http.Request) result {
 	// Read the whole body first: net/http only notices a client disconnect,
 	// and cancels r.Context(), once the body has been read to the end.
 	body, err := s.readBody(w, r)
 	if errors.Is(err, os.ErrDeadlineExceeded) {
-		http.Error(w, "the request body took too long", http.StatusRequestTimeout)
-		return
+		return reject(w, http.StatusRequestTimeout, "the request body took too long")
 	}
 	if err != nil {
-		http.Error(w, "cannot read the request body", http.StatusBadRequest)
-		return
+		return reject(w, http.StatusBadRequest, "cannot read the request body")
 	}
 	var in struct {
 		Model  string `json:"model"`
 		Prompt string `json:"prompt"`
 	}
 	if err := json.Unmarshal(body, &in); err != nil || in.Prompt == "" {
-		http.Error(w, "body must be JSON with a prompt", http.StatusBadRequest)
-		return
+		return reject(w, http.StatusBadRequest, "body must be JSON with a prompt")
 	}
 
-	// Cancelled when the client leaves, and also when this handler returns, so
-	// the provider always stops.
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
+	if in.Model != "" {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String("gen_ai.request.model", in.Model))
+	}
+
 	if s.Limits.Total > 0 {
 		deadline := time.Now().Add(s.Limits.Total)
 		var stop context.CancelFunc
@@ -97,17 +116,13 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		defer rc.SetWriteDeadline(time.Time{})
 	}
 
-	tokens, err := s.relay(ctx, w, provider.Request{Model: in.Model, Prompt: in.Prompt})
-	switch {
-	case err == nil:
-		s.Log.Info("stream", "outcome", "completed", "tokens", tokens)
-	case errors.Is(err, errTimeout), errors.Is(err, os.ErrDeadlineExceeded):
-		s.Log.Error("stream", "outcome", "timeout", "tokens", tokens, "err", err)
-	case r.Context().Err() != nil: // the client left, which also sets err
-		s.Log.Info("stream", "outcome", "cancelled", "tokens", tokens)
-	default:
-		s.Log.Error("stream", "outcome", "failed", "tokens", tokens, "err", err)
-	}
+	return s.relay(ctx, w, provider.Request{Model: in.Model, Prompt: in.Prompt})
+}
+
+// reject answers a request that is the client's fault.
+func reject(w http.ResponseWriter, status int, message string) result {
+	http.Error(w, message, status)
+	return result{status: status, err: errors.New(message)}
 }
 
 // readBody reads the whole request body within Limits.Body.
@@ -132,12 +147,14 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, error
 	return body, err
 }
 
-// relay copies the provider's events to w and returns how many tokens it sent.
-func (s *Server) relay(ctx context.Context, w http.ResponseWriter, req provider.Request) (int, error) {
-	// A limit that runs out cancels ctx, which also stops the provider.
+// relay copies the provider's events to w.
+func (s *Server) relay(ctx context.Context, w http.ResponseWriter, req provider.Request) result {
+	// Cancelled when the client leaves, when a limit runs out and when this
+	// function returns, so the provider always stops. A limit gives its own reason.
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
+	start := time.Now()
 	stop := startLimit(cancel, s.Limits.FirstToken, errFirstToken)
 	defer stop()
 	events, err := s.Provider.Stream(ctx, req)
@@ -145,7 +162,7 @@ func (s *Server) relay(ctx context.Context, w http.ResponseWriter, req provider.
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
 		}
-		return 0, failBeforeCommit(w, err)
+		return failBeforeCommit(w, err)
 	}
 
 	// Wait for the first event before writing anything. Until then a failure
@@ -153,7 +170,7 @@ func (s *Server) relay(ctx context.Context, w http.ResponseWriter, req provider.
 	event := next(ctx, events)
 	stop()
 	if event.Kind == provider.KindError {
-		return 0, failBeforeCommit(w, event.Err)
+		return failBeforeCommit(w, event.Err)
 	}
 
 	// Commit point: from here the status is 200, and a failure can only be
@@ -161,19 +178,27 @@ func (s *Server) relay(ctx context.Context, w http.ResponseWriter, req provider.
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 
-	for tokens := 0; ; {
+	res := result{status: http.StatusOK}
+	if event.Kind == provider.KindToken {
+		res.firstToken = time.Since(start)
+	}
+
+	for {
 		switch event.Kind {
 		case provider.KindToken:
 			if err := writeEvent(w, "token", map[string]string{"text": event.Token}); err != nil {
-				return tokens, err
+				res.err = err
+				return res
 			}
-			tokens++
+			res.tokens++
 		case provider.KindDone:
-			return tokens, writeEvent(w, "done", struct{}{})
+			res.err = writeEvent(w, "done", struct{}{})
+			return res
 		default:
 			// The client gets a fixed message; the details stay in the log.
 			msg := map[string]string{"message": publicMessage(event.Err)}
-			return tokens, errors.Join(event.Err, writeEvent(w, "error", msg))
+			res.err = errors.Join(event.Err, writeEvent(w, "error", msg))
+			return res
 		}
 
 		stop := startLimit(cancel, s.Limits.Idle, errIdle)
@@ -192,14 +217,14 @@ func startLimit(cancel context.CancelCauseFunc, d time.Duration, cause error) (s
 	return func() { timer.Stop() }
 }
 
-// failBeforeCommit answers with a real HTTP error, and returns err for the log.
-func failBeforeCommit(w http.ResponseWriter, err error) error {
+// failBeforeCommit answers with a real HTTP error.
+func failBeforeCommit(w http.ResponseWriter, err error) result {
 	status := http.StatusBadGateway
 	if errors.Is(err, errTimeout) {
 		status = http.StatusGatewayTimeout
 	}
 	http.Error(w, publicMessage(err), status)
-	return err
+	return result{status: status, err: err}
 }
 
 // publicMessage is what the client may know about err.
