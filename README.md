@@ -1,9 +1,9 @@
-# model-gateway
+# 🌊 model-gateway
 
 A learning project: a gateway that streams replies from model providers. For
 now the only provider is a fake one, which can also hang, fail or be slow.
 
-## Run it
+## 🚀 Run it
 
 ```sh
 go run ./cmd/gateway -mode slow   # normal, slow, fail or hang
@@ -14,7 +14,7 @@ go test -race ./...
 Time limits are flags: `-body 10s -first-token 10s -idle 15s -total 2m`. To see a 504, run
 `-mode slow -first-token 200ms`.
 
-## Traces
+## 🔭 Traces
 
 Each request makes one OpenTelemetry span, printed as JSON on standard output.
 Logs go to standard error and carry the same `trace_id`. Prompts and replies are
@@ -31,7 +31,7 @@ never recorded.
 The `gen_ai` names come from OpenTelemetry's conventions for generative AI,
 which are still in development and may change.
 
-## Components
+## 🧩 Components
 
 The server depends only on the `Provider` interface.
 
@@ -53,7 +53,7 @@ flowchart LR
     main -.->|creates| fake
 ```
 
-## One request
+## 🔄 One request
 
 ```mermaid
 sequenceDiagram
@@ -76,7 +76,7 @@ sequenceDiagram
 
 If the client disconnects, `ctx` is cancelled and the provider goroutine stops.
 
-## How a request can end
+## 🏁 How a request can end
 
 ```mermaid
 flowchart TD
@@ -102,6 +102,6 @@ flowchart TD
 After the commit point the status can't change, so a failure is reported as an
 `error` event inside the stream.
 
-## Not built yet
+## 🚧 Not built yet
 
 - A real provider.
