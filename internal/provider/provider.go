@@ -30,7 +30,8 @@ type Event struct {
 
 // Provider streams a model's reply.
 //
-// The returned error covers failures before the stream starts. Later failures
+// Stream may block until the provider accepts the request. The returned error
+// covers failures before the stream starts. Later failures
 // arrive as an Event. The provider closes the channel when it stops, and it
 // must stop when ctx is cancelled.
 type Provider interface {

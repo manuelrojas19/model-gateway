@@ -11,6 +11,9 @@ curl -N -d '{"prompt":"hi"}' localhost:8080/v1/stream   # in another terminal
 go test -race ./...
 ```
 
+Time limits are flags: `-body 10s -first-token 10s -idle 15s -total 2m`. To see a 504, run
+`-mode slow -first-token 200ms`.
+
 ## Components
 
 The server depends only on the `Provider` interface.
@@ -60,10 +63,13 @@ If the client disconnects, `ctx` is cancelled and the provider goroutine stops.
 
 ```mermaid
 flowchart TD
-    start[Request received] --> valid{Valid JSON<br/>with a prompt?}
+    start[Request received] --> body{Body received<br/>in time?}
+    body -->|no| slow[408]
+    body -->|yes| valid{Valid JSON<br/>with a prompt?}
     valid -->|no| bad[400]
     valid -->|yes| first{First event?}
     first -->|"error, or channel closed"| gateway502["502<br/>log: failed"]
+    first -->|"first-token or total limit"| gateway504["504<br/>log: timeout"]
     first -->|token| commit["Commit: status 200<br/>send the token"]
     first -->|done| done["Send done<br/>log: completed"]
     commit --> following{Next event?}
@@ -71,6 +77,7 @@ flowchart TD
     send --> following
     following -->|done| done
     following -->|"error, or closed without a final event"| failed["Send error in the stream<br/>log: failed"]
+    following -->|"idle or total limit"| late["Send error in the stream<br/>log: timeout"]
     first -->|client left| cancelled["Stop the provider<br/>log: cancelled"]
     following -->|client left| cancelled
 ```
@@ -80,6 +87,5 @@ After the commit point the status can't change, so a failure is reported as an
 
 ## Not built yet
 
-- Time limits: a provider that hangs keeps the request open while the client waits.
 - Traces with time to first token and total time.
 - A real provider.
