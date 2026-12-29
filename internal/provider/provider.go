@@ -47,3 +47,13 @@ type Event struct {
 type Provider interface {
 	Stream(ctx context.Context, req Request) (<-chan Event, error)
 }
+
+// send delivers e, or reports false if ctx is cancelled first.
+func send(ctx context.Context, events chan<- Event, e Event) bool {
+	select {
+	case events <- e:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}

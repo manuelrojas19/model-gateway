@@ -92,13 +92,3 @@ func (f *Fake) slow(ctx context.Context, events chan<- Event) {
 	}
 	send(ctx, events, Event{Kind: KindDone})
 }
-
-// send delivers e, or reports false if ctx is cancelled first.
-func send(ctx context.Context, events chan<- Event, e Event) bool {
-	select {
-	case events <- e:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
