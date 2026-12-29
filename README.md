@@ -137,6 +137,41 @@ If the client disconnects, `ctx` is cancelled and the provider goroutine stops.
 With Ollama, that also closes the call to `/api/chat`, and Ollama stops
 generating.
 
+## 🔁 From Ollama to the client
+
+Two goroutines work on each request. The provider's reads Ollama's format, the
+server's writes SSE, and a channel of `Event` connects them. The provider's
+starts only after Ollama accepts the request, so a refusal can still become an
+HTTP error.
+
+```mermaid
+sequenceDiagram
+    participant O as Ollama
+    participant P as Provider goroutine
+    participant S as Server goroutine
+    participant C as Client
+    S->>O: Stream sends POST /api/chat
+    O-->>S: status 200
+    S->>P: Stream starts it and returns the channel
+    loop each token
+        O-->>P: JSON line
+        Note over P: readReply decodes it
+        P-->>S: send puts an Event in the channel
+        S-->>C: writeEvent writes SSE and flushes
+    end
+    O-->>P: line with done true
+    P-->>S: KindDone
+    S-->>C: event: done
+```
+
+The same token in each format:
+
+| Where | Format |
+| --- | --- |
+| Ollama to provider | `{"message":{"content":"Paris"},"done":false}` |
+| Provider to server | `Event{Kind: KindToken, Token: "Paris"}` |
+| Server to client | `event: token` and `data: {"text":"Paris"}` |
+
 ## 🏁 How a request can end
 
 ```mermaid
