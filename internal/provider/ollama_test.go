@@ -73,6 +73,44 @@ func TestOllamaSendsTheRequest(t *testing.T) {
 	}
 }
 
+func TestOllamaLoadsTheDefaultModel(t *testing.T) {
+	var got map[string]any
+	o := newOllama(t, func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		io.WriteString(w, `{"done":true,"done_reason":"load"}`)
+	})
+	o.Model, o.KeepAlive = "default", 30*time.Minute
+	if err := o.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["messages"]; ok || got["model"] != "default" || got["keep_alive"] != "30m0s" {
+		t.Errorf("unexpected request: %v", got)
+	}
+}
+
+func TestOllamaChoosesTheModel(t *testing.T) {
+	for asked, want := range map[string]string{"": "default", "other": "other"} {
+		var got struct{ Model string }
+		o := newOllama(t, func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Error(err)
+			}
+			io.WriteString(w, `{"done":true}`+"\n")
+		})
+		o.Model = "default"
+		events, err := o.Stream(t.Context(), Request{Model: asked, Prompt: "Hi"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		collect(t, events)
+		if got.Model != want {
+			t.Errorf("asked for %q: got model %q, want %q", asked, got.Model, want)
+		}
+	}
+}
+
 // Every way a reply can end. Only done:true counts as complete.
 func TestOllamaEndings(t *testing.T) {
 	const twoTokens = `{"message":{"content":"Paris"},"done":false}` + "\n" +

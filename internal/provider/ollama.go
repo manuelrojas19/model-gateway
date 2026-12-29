@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 )
 
 const (
@@ -22,7 +23,9 @@ var errIncomplete = errors.New("ollama: stream ended without done")
 
 // Ollama is a Provider that calls Ollama's native chat API.
 type Ollama struct {
-	BaseURL string // such as http://localhost:11434
+	BaseURL   string        // such as http://localhost:11434
+	Model     string        // used when a request names none
+	KeepAlive time.Duration // how long the model stays loaded; zero means Ollama's default
 
 	// Client is optional. Its Timeout must stay zero: it includes reading the
 	// body, so it would cut long replies. The context carries the limits.
@@ -37,10 +40,14 @@ type ollamaMessage struct {
 }
 
 type ollamaRequest struct {
-	Model    string          `json:"model"`
-	Messages []ollamaMessage `json:"messages"`
-	Stream   bool            `json:"stream"`
-	Think    bool            `json:"think"`
+	Model     string          `json:"model"`
+	Messages  []ollamaMessage `json:"messages,omitempty"` // none means only load the model
+	Stream    bool            `json:"stream"`
+	KeepAlive string          `json:"keep_alive,omitempty"`
+
+	// Think stays false. Thinking arrives outside Content, so the gateway would
+	// see only silence and could cancel a model that is working.
+	Think bool `json:"think"`
 }
 
 // ollamaLine is one line of a reply. A failure after the 200 arrives in Error.
@@ -50,38 +57,29 @@ type ollamaLine struct {
 	Error   string        `json:"error"`
 }
 
+// Load asks Ollama to load the default model now, so the first request doesn't
+// wait for it. It returns when the model is ready.
+func (o *Ollama) Load(ctx context.Context) error {
+	resp, err := o.chat(ctx, ollamaRequest{Model: o.Model})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return fmt.Errorf("ollama: load %s: %w", o.Model, err)
+	}
+	return nil
+}
+
 // Stream implements Provider. It returns once Ollama has sent its status.
 func (o *Ollama) Stream(ctx context.Context, req Request) (<-chan Event, error) {
-	body, err := json.Marshal(ollamaRequest{
-		Model:    req.Model,
+	resp, err := o.chat(ctx, ollamaRequest{
+		Model:    cmp.Or(req.Model, o.Model),
 		Messages: []ollamaMessage{{Role: "user", Content: req.Prompt}},
 		Stream:   true,
-		// Thinking arrives outside Content, so the gateway would see only
-		// silence and could cancel a model that is working.
-		Think: false,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("ollama: encode request: %w", err)
-	}
-
-	// ctx is what closes this connection when the client leaves.
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, o.BaseURL+"/api/chat", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("ollama: create request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	client := o.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("ollama: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		defer resp.Body.Close()
-		return nil, statusError(resp)
+		return nil, err
 	}
 
 	events := make(chan Event)
@@ -95,6 +93,38 @@ func (o *Ollama) Stream(ctx context.Context, req Request) (<-chan Event, error) 
 		send(ctx, events, Event{Kind: KindDone})
 	}()
 	return events, nil
+}
+
+// chat calls Ollama and returns its response, which has status 200. The caller
+// must close the body.
+func (o *Ollama) chat(ctx context.Context, r ollamaRequest) (*http.Response, error) {
+	if o.KeepAlive > 0 {
+		r.KeepAlive = o.KeepAlive.String()
+	}
+	body, err := json.Marshal(r)
+	if err != nil {
+		return nil, fmt.Errorf("ollama: encode request: %w", err)
+	}
+	// ctx is what closes this connection when the client leaves.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.BaseURL+"/api/chat", bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("ollama: create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := o.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("ollama: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		return nil, statusError(resp)
+	}
+	return resp, nil
 }
 
 // readReply sends a token event for each piece of text. It returns nil only if

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log/slog"
 	"net/http"
@@ -17,9 +18,17 @@ import (
 	"github.com/manuelrojas19/model-gateway/internal/server"
 )
 
+// loadLimit is the longest wait for a model to load at startup.
+const loadLimit = 2 * time.Minute
+
 func main() {
 	addr := flag.String("addr", "localhost:8080", "address to listen on")
+	name := flag.String("provider", "fake", "model provider: fake or ollama")
 	mode := flag.String("mode", "normal", "fake provider mode: normal, hang, fail or slow")
+	ollama := &provider.Ollama{}
+	flag.StringVar(&ollama.BaseURL, "ollama-url", "http://localhost:11434", "address of Ollama")
+	flag.StringVar(&ollama.Model, "model", "llama3.1:8b", "Ollama model for requests that name none")
+	flag.DurationVar(&ollama.KeepAlive, "keep-alive", 30*time.Minute, "how long Ollama keeps an unused model loaded")
 	var limits server.Limits
 	flag.DurationVar(&limits.Body, "body", 10*time.Second, "longest time to receive the request body")
 	flag.DurationVar(&limits.FirstToken, "first-token", 10*time.Second, "longest wait for the first token")
@@ -33,23 +42,50 @@ func main() {
 		log.Error("cannot set up traces", "err", err)
 		os.Exit(1)
 	}
-	s := &server.Server{
-		Provider: &provider.Fake{
+
+	var p provider.Provider
+	switch *name {
+	case "fake":
+		p = &provider.Fake{
 			Mode:      provider.Mode(*mode),
 			Tokens:    []string{"The", " capital", " of", " France", " is", " Paris."},
 			FailAfter: 3,
 			Delay:     500 * time.Millisecond,
-		},
-		Limits: limits,
-		Log:    log,
-		Tracer: traces.Tracer("model-gateway"),
+		}
+	case "ollama":
+		load(log, ollama)
+		p = ollama
+	default:
+		log.Error("unknown provider", "provider", *name)
+		os.Exit(2)
+	}
+
+	s := &server.Server{
+		Provider: p,
+		Limits:   limits,
+		Log:      log,
+		Tracer:   traces.Tracer("model-gateway"),
 	}
 	srv := &http.Server{Addr: *addr, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
-	log.Info("listening", "addr", *addr, "mode", *mode)
+	log.Info("listening", "addr", *addr, "provider", *name)
 	if err := srv.ListenAndServe(); err != nil {
 		log.Error("server stopped", "err", err)
 		os.Exit(1)
 	}
+}
+
+// load gets the default model ready before the gateway accepts requests. A
+// failure is not fatal: Ollama may start later, and requests report the error.
+func load(log *slog.Logger, o *provider.Ollama) {
+	ctx, cancel := context.WithTimeout(context.Background(), loadLimit)
+	defer cancel()
+	log.Info("loading model", "model", o.Model)
+	start := time.Now()
+	if err := o.Load(ctx); err != nil {
+		log.Warn("cannot load the model", "model", o.Model, "err", err)
+		return
+	}
+	log.Info("model ready", "model", o.Model, "took", time.Since(start))
 }
 
 // newTracerProvider prints each trace to standard output; logs go to standard

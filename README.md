@@ -1,7 +1,8 @@
 # 🌊 model-gateway
 
-A learning project: a gateway that streams replies from model providers. For
-now the only provider is a fake one, which can also hang, fail or be slow.
+A learning project: a gateway that streams replies from model providers. It has
+two: [Ollama](https://ollama.com), which runs models on your machine, and a fake
+one that can also hang, fail or be slow.
 
 ## 🚀 Run it
 
@@ -13,6 +14,57 @@ go test -race ./...
 
 Time limits are flags: `-body 10s -first-token 10s -idle 15s -total 2m`. To see a 504, run
 `-mode slow -first-token 200ms`.
+
+## 🦙 Use a real model with Ollama
+
+You need:
+
+- Go 1.27 or later.
+- Ollama. This was tested with version 0.40.26.
+- Free disk space and memory for the model. `llama3.1:8b` downloads 4.9 GB and
+  uses about 5.3 GB of memory. For a smaller machine, `llama3.2:1b` downloads
+  1.3 GB.
+
+**1. Install Ollama.** With Homebrew on macOS:
+
+```sh
+brew install ollama
+```
+
+For Linux, Windows or the desktop app, see the
+[download page](https://ollama.com/download).
+
+**2. Start it** and leave it running. Skip this if the desktop app is open.
+
+```sh
+ollama serve
+```
+
+**3. Download a model** in another terminal, and check that it answers:
+
+```sh
+ollama pull llama3.1:8b
+ollama run llama3.1:8b "Say hi"
+```
+
+**4. Run the gateway** and send it a prompt from another terminal:
+
+```sh
+go run ./cmd/gateway -provider ollama -model llama3.1:8b
+curl -N -d '{"prompt":"hi"}' localhost:8080/v1/stream
+```
+
+A request can choose another downloaded model with `"model":"qwen3"`.
+
+The gateway loads the default model before it listens, and `-keep-alive 30m`
+keeps it loaded. Thinking is turned off, because the gateway would see it only as
+silence.
+
+| Problem | Likely cause |
+| --- | --- |
+| The log says `cannot load the model` with `connection refused` | Ollama is not running, or `-ollama-url` is wrong |
+| 404 `model not found` | The model is not downloaded: run `ollama pull` |
+| 504 on the first request to another model | It was still loading: try again, or raise `-first-token` |
 
 ## 🔭 Traces
 
@@ -43,14 +95,21 @@ flowchart LR
         server["internal/server<br/>HTTP and SSE"]
         contract["Provider interface<br/>internal/provider"]
         fake["Fake provider<br/>normal, slow, fail, hang"]
+        real["Ollama provider"]
     end
+    ollama["Ollama<br/>localhost:11434"]
     client -->|"POST /v1/stream"| server
     server -->|"SSE events"| client
     server -->|"Stream(ctx, req)"| contract
     fake -.->|implements| contract
     fake -->|"channel of Event"| server
+    real -.->|implements| contract
+    real -->|"channel of Event"| server
+    real -->|"POST /api/chat"| ollama
+    ollama -->|"JSON lines"| real
     main -.->|"creates and connects"| server
-    main -.->|creates| fake
+    main -.->|creates one| fake
+    main -.->|creates one| real
 ```
 
 ## 🔄 One request
@@ -75,6 +134,8 @@ sequenceDiagram
 ```
 
 If the client disconnects, `ctx` is cancelled and the provider goroutine stops.
+With Ollama, that also closes the call to `/api/chat`, and Ollama stops
+generating.
 
 ## 🏁 How a request can end
 
@@ -106,4 +167,5 @@ After the commit point the status can't change, so a failure is reported as an
 
 ## 🚧 Not built yet
 
-- A real provider.
+- A limit on how many requests go to Ollama at once. While it is busy, another
+  request waits in its queue and can reach the first-token limit.
