@@ -196,8 +196,8 @@ func (s *Server) relay(ctx context.Context, w http.ResponseWriter, req provider.
 			return res
 		default:
 			// The client gets a fixed message; the details stay in the log.
-			msg := map[string]string{"message": publicMessage(event.Err)}
-			res.err = errors.Join(event.Err, writeEvent(w, "error", msg))
+			_, message := publicError(event.Err)
+			res.err = errors.Join(event.Err, writeEvent(w, "error", map[string]string{"message": message}))
 			return res
 		}
 
@@ -219,20 +219,24 @@ func startLimit(cancel context.CancelCauseFunc, d time.Duration, cause error) (s
 
 // failBeforeCommit answers with a real HTTP error.
 func failBeforeCommit(w http.ResponseWriter, err error) result {
-	status := http.StatusBadGateway
-	if errors.Is(err, errTimeout) {
-		status = http.StatusGatewayTimeout
-	}
-	http.Error(w, publicMessage(err), status)
+	status, message := publicError(err)
+	http.Error(w, message, status)
 	return result{status: status, err: err}
 }
 
-// publicMessage is what the client may know about err.
-func publicMessage(err error) string {
-	if errors.Is(err, errTimeout) {
-		return "the provider took too long"
+// publicError is what the client may know about err. After the commit point
+// only the message can still be sent.
+func publicError(err error) (status int, message string) {
+	switch {
+	case errors.Is(err, errTimeout):
+		return http.StatusGatewayTimeout, "the provider took too long"
+	case errors.Is(err, provider.ErrModelNotFound):
+		return http.StatusNotFound, "model not found"
+	case errors.Is(err, provider.ErrOverloaded):
+		return http.StatusServiceUnavailable, "the provider is overloaded, try again later"
+	default:
+		return http.StatusBadGateway, "the provider failed"
 	}
-	return "the provider failed"
 }
 
 // next returns the provider's next event. Cancellation, a channel closed too

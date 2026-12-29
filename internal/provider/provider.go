@@ -1,7 +1,17 @@
 // Package provider defines the contract between the gateway and a model provider.
 package provider
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// Failures that a client can act on. A provider wraps one of them when it knows
+// the reason; the server then chooses what to tell the client.
+var (
+	ErrModelNotFound = errors.New("model not found")
+	ErrOverloaded    = errors.New("provider overloaded")
+)
 
 // Request is what a client asks a model to do.
 type Request struct {

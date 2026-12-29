@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -134,13 +135,33 @@ func TestOllamaAcceptsALongLine(t *testing.T) {
 }
 
 func TestOllamaReportsABadStatusBeforeTheStream(t *testing.T) {
-	o := newOllama(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		io.WriteString(w, `{"error":"model 'm' not found"}`)
-	})
-	_, err := o.Stream(t.Context(), Request{Model: "m", Prompt: "Hi"})
-	if err == nil || !strings.Contains(err.Error(), "404") || !strings.Contains(err.Error(), "not found") {
-		t.Fatalf("got %v, want the status and Ollama's message", err)
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   error // nil means neither known error
+	}{
+		{"unknown model", 404, `{"error":"model 'm' not found"}`, ErrModelNotFound},
+		{"wrong address", 404, "404 page not found", nil},
+		{"queue full", 503, `{"error":"server busy"}`, ErrOverloaded},
+		{"internal failure", 500, `{"error":"out of memory"}`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := newOllama(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+				io.WriteString(w, tt.body)
+			})
+			_, err := o.Stream(t.Context(), Request{Model: "m", Prompt: "Hi"})
+			if err == nil || !strings.Contains(err.Error(), strconv.Itoa(tt.status)) {
+				t.Fatalf("got %v, want an error with status %d", err, tt.status)
+			}
+			for _, known := range []error{ErrModelNotFound, ErrOverloaded} {
+				if got, want := errors.Is(err, known), known == tt.want; got != want {
+					t.Errorf("errors.Is(%q, %q) = %v, want %v", err, known, got, want)
+				}
+			}
+		})
 	}
 }
 

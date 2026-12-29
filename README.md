@@ -85,7 +85,9 @@ flowchart TD
     body -->|yes| valid{Valid JSON<br/>with a prompt?}
     valid -->|no| bad["400<br/>log: rejected"]
     valid -->|yes| first{First event?}
-    first -->|"error, or channel closed"| gateway502["502<br/>log: failed"]
+    first -->|model not found| missing["404<br/>log: rejected"]
+    first -->|provider overloaded| busy["503<br/>log: failed"]
+    first -->|"any other error, or channel closed"| gateway502["502<br/>log: failed"]
     first -->|"first-token or total limit"| gateway504["504<br/>log: timeout"]
     first -->|token| commit["Commit: status 200<br/>send the token"]
     first -->|done| done["Send done<br/>log: completed"]

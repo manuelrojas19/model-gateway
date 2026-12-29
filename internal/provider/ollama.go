@@ -3,6 +3,7 @@ package provider
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -132,8 +133,14 @@ func statusError(resp *http.Response) error {
 	}
 	// The body only adds detail, so a failure to read it is not reported.
 	_ = json.NewDecoder(io.LimitReader(resp.Body, maxErrorBytes)).Decode(&body)
-	if body.Error == "" {
-		return fmt.Errorf("ollama: status %d", resp.StatusCode)
+	err := fmt.Errorf("ollama: status %d: %s", resp.StatusCode, cmp.Or(body.Error, "no details"))
+	switch {
+	// Without a message from Ollama, a 404 more likely means a wrong BaseURL.
+	case resp.StatusCode == http.StatusNotFound && body.Error != "":
+		return fmt.Errorf("%w: %w", ErrModelNotFound, err)
+	case resp.StatusCode == http.StatusServiceUnavailable:
+		return fmt.Errorf("%w: %w", ErrOverloaded, err)
+	default:
+		return err
 	}
-	return fmt.Errorf("ollama: status %d: %s", resp.StatusCode, body.Error)
 }

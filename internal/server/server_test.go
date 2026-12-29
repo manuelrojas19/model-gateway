@@ -3,6 +3,8 @@ package server
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -70,6 +72,40 @@ func TestStreamReplies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			res := post(t, t.Context(), tt.provider, tt.body)
+			got, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.StatusCode != tt.status || string(got) != tt.want {
+				t.Fatalf("got %d %q, want %d %q", res.StatusCode, got, tt.status, tt.want)
+			}
+		})
+	}
+}
+
+// refusedProvider fails before its stream starts.
+type refusedProvider struct{ err error }
+
+func (p refusedProvider) Stream(context.Context, provider.Request) (<-chan provider.Event, error) {
+	return nil, p.err
+}
+
+// The client gets a status it can act on, and never the provider's own words.
+func TestRefusedRequestStatus(t *testing.T) {
+	const secret = "ollama: internal detail"
+	tests := []struct {
+		name   string
+		err    error
+		status int
+		want   string
+	}{
+		{"unknown model", fmt.Errorf("%w: %s", provider.ErrModelNotFound, secret), 404, "model not found\n"},
+		{"overloaded", fmt.Errorf("%w: %s", provider.ErrOverloaded, secret), 503, "the provider is overloaded, try again later\n"},
+		{"any other failure", errors.New(secret), 502, "the provider failed\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := post(t, t.Context(), refusedProvider{tt.err}, `{"prompt":"hi"}`)
 			got, err := io.ReadAll(res.Body)
 			if err != nil {
 				t.Fatal(err)
